@@ -4,11 +4,13 @@ macOS 原生窗口层：发现 WOA 窗口、截图、激活、权限预检。
 仅依赖 PyObjC (Quartz/AppKit) + numpy/cv2，供 MacNativeController 与校准工具复用。
 """
 
+import functools
 import sys
 
 import numpy as np
 import cv2
 
+import objc
 import Quartz
 import AppKit
 from ApplicationServices import AXIsProcessTrusted
@@ -18,6 +20,15 @@ WOA_NAME_HINTS = ("world of airports", "worldofairports")
 
 class MacWindowError(RuntimeError):
     pass
+
+
+def _drained(fn):
+    """在独立 autorelease pool 中执行：机器人工作线程常驻、默认池永不排空，否则每帧的 PNG 等对象会一直累积（~2.7MB/帧）。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with objc.autorelease_pool():
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _require_mac():
@@ -63,6 +74,7 @@ def _bounds_dict_to_rect(bounds):
     }
 
 
+@_drained
 def list_windows(name_filter=True):
     """返回当前屏上窗口列表，每项 dict: id, owner, name, pid, layer, bounds(x,y,w,h)。"""
     _require_mac()
@@ -93,6 +105,7 @@ def find_woa_window():
     return max(candidates, key=lambda w: w["bounds"]["w"] * w["bounds"]["h"])
 
 
+@_drained
 def owner_pid_at(gx, gy):
     """返回全局点 (gx, gy) 处最上层可见窗口的进程 pid（普通窗口/置顶浮窗），无则 None。
     只看 layer 0~19：Dock(20) 有一个覆盖全屏的透明窗口，菜单栏在 24+。"""
@@ -116,6 +129,7 @@ def get_window_by_id(window_id):
     return None
 
 
+@_drained
 def activate_window(window):
     """将目标 app 置于最前（合成输入要求 App Store iOS 应用为最前窗口）。"""
     pid = window.get("pid", 0)
@@ -137,10 +151,12 @@ def _cgimage_to_bgr(cgimage):
     png = rep.representationUsingType_properties_(AppKit.NSBitmapImageFileTypePNG, {})
     if png is None:
         return None
-    arr = np.frombuffer(bytes(png), dtype=np.uint8)
+    # 不能用 bytes(png)：PyObjC 下每次调用会泄漏整张 PNG（~2.7MB/帧，长跑累积到数十 GB）
+    arr = np.frombuffer(png, dtype=np.uint8)
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
+@_drained
 def capture_window(window):
     """
     截取指定窗口当前画面，返回 (img_bgr, scale)。
